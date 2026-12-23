@@ -1,51 +1,56 @@
 """
-Compute one day's portfolio_snapshots row — Phase 7, DESIGN.md §6.5 / §13
-Phase 7.
+Compute portfolio_snapshots rows — Phase 7, DESIGN.md §6.5 / §13 Phase 7.
 
 Run this once per trading day, after that day's trades (if any) have been
-recorded via record_trade.py. It's the step that turns the raw trades/
-positions ledger into the single daily NAV number everything else (the
-Dashboard, the Returns screen's trailing-horizon calculations) reads.
+recorded via record_trade.py. It's the step that turns the raw trades
+ledger into the single daily NAV number everything else (the Dashboard,
+the Returns screen's trailing-horizon calculations) reads.
 
-What it does:
-  1. Re-marks the LONG sleeve's positions to the latest available
-     price_history close on or before the snapshot date, updating
-     positions.current_price/market_value/unrealized_pnl in place.
-  2. Computes cash_balance by replaying every trade's cash impact against
-     fund_metadata.initial_capital (buys subtract dollar_amount +
-     commission, sells add dollar_amount - commission) — this is the
-     literal ledger, not a running/cached balance, so it's always
-     derivable from source-of-truth trades even if this script has never
-     run before.
-  3. Sums long_sleeve_value + hedge_sleeve_value + cash_balance = NAV,
-     computes daily_pnl/daily_return_pct against the prior snapshot (or
-     against initial_capital if this is the first one), and cumulative
-     return since fund_start_date.
-  4. Upserts the result into portfolio_snapshots for the given date.
+What it does for a snapshot date:
+  1. Rebuilds cash and holdings by replaying the trades ledger from
+     fund_metadata.initial_capital, using only trades dated on or before
+     the snapshot date (src/portfolio/ledger.py). The `positions` table is
+     deliberately NOT read for valuation: it holds today's state, so using
+     it for a past date leaks later trades into that date's NAV.
+  2. Values the long sleeve at the latest price_history close on or before
+     the snapshot date, and the hedge sleeve at its last execution price.
+  3. Upserts NAV = cash + long + hedge into portfolio_snapshots, with
+     daily P&L/return against the prior snapshot (or initial_capital if
+     this is the first one) and cumulative return since fund_start_date.
+  4. Only when the snapshot date is today: re-marks the LONG sleeve's live
+     `positions` rows (current_price/market_value/unrealized_pnl). A run
+     for a past date, and --rebuild, never write to `positions`.
+
+--rebuild recomputes the snapshots that already exist, oldest first, so
+each daily return chains off a corrected prior NAV. Use it after
+backdating a trade, or to repair rows written before point-in-time
+valuation existed. It is one transaction: if any date fails, no date is
+changed. It never adds or deletes snapshot dates.
 
 KNOWN v1 LIMITATIONS (same explicit-open-item pattern as Phase 9's and
 record_trade.py's addenda):
-  - Only the LONG sleeve gets re-marked to a live price here. The HEDGE
-    sleeve (VIX futures / SPY puts) has no wired-up daily settlement/
-    premium re-marking path yet — those positions' current_price stays
-    at whatever record_trade.py last set it to (the execution price of
-    the last trade in that position), so hedge_sleeve_value can go stale
-    between hedge trades. Wire this to vix_futures_provider.py /
+  - The HEDGE sleeve (VIX futures / SPY puts) has no wired-up daily
+    settlement/premium re-marking path yet, so hedge_sleeve_value can go
+    stale between hedge trades. Wire this to vix_futures_provider.py /
     options_provider.py once the hedge sleeve is actually holding a
     Phase 9 position (see run_hedge_sizing_cron.py's own limitations).
-  - If a long-sleeve ticker has no price_history row on or before the
-    snapshot date (e.g. ingestion hasn't caught up yet for that day),
-    that position's market_value falls back to its last-known
-    current_price rather than blocking the whole snapshot — logged as a
+  - A long-sleeve ticker with no close on or before the snapshot date is
+    valued at its last execution price rather than blocking the whole
+    snapshot. That, and any close more than a week old, is logged as a
     JobRun note so it's visible, not silent.
+  - Splits, dividends and capital contributions/withdrawals after
+    inception are not in the trades ledger, so they are not reflected.
 
 Usage:
     python scripts/compute_portfolio_snapshot.py
     python scripts/compute_portfolio_snapshot.py --date 2026-07-15
+    python scripts/compute_portfolio_snapshot.py --rebuild
+    python scripts/compute_portfolio_snapshot.py --rebuild --from 2026-07-15
 """
 
 import argparse
 import sys
+from collections import Counter
 from datetime import date
 
 sys.path.insert(0, ".")
@@ -55,67 +60,201 @@ load_dotenv()
 
 from src.db import get_connection
 from src.job_run import JobRun
+from src.portfolio.ledger import (
+    QUANTITY_TOLERANCE,
+    ClosePrice,
+    LedgerError,
+    Trade,
+    compute_returns,
+    replay_trades,
+    value_portfolio,
+)
 
 
-def _mark_long_sleeve_to_market(cur, snapshot_date, job):
-    cur.execute("SELECT ticker, quantity, avg_cost_basis, current_price FROM positions WHERE sleeve = 'long'")
-    long_positions = cur.fetchall()
+def _load_trades(cur, through):
+    """Trades up to `through`, in the order they were recorded within a day.
 
-    for ticker, quantity, avg_cost_basis, stale_price in long_positions:
-        cur.execute(
-            """
-            SELECT close FROM price_history
-            WHERE ticker = %s AND date <= %s
-            ORDER BY date DESC LIMIT 1
-            """,
-            (ticker, snapshot_date),
-        )
-        row = cur.fetchone()
-        if row and row[0] is not None:
-            mark_price = float(row[0])
-        else:
-            mark_price = float(stale_price) if stale_price is not None else float(avg_cost_basis)
-            job.note(f"no price_history for {ticker} on/before {snapshot_date}, used stale price {mark_price}")
+    `trades` has no timestamp and trade_id is random, so the recording
+    order comes from the job_runs row each trade links to.
+    """
+    cur.execute(
+        """
+        SELECT t.trade_date, t.ticker, t.side, t.sleeve, t.quantity, t.price,
+               t.dollar_amount, t.commission_fees
+        FROM trades t
+        LEFT JOIN job_runs j ON j.run_id = t.run_id
+        WHERE t.trade_date <= %s
+        ORDER BY t.trade_date, j.start_time NULLS FIRST, t.trade_id
+        """,
+        (through,),
+    )
+    return [Trade(*row) for row in cur.fetchall()]
 
-        market_value = float(quantity) * mark_price
-        unrealized_pnl = market_value - (float(quantity) * float(avg_cost_basis))
+
+def _load_closes(cur, tickers, as_of):
+    """Latest non-NULL close on or before `as_of` for each ticker that has one."""
+    if not tickers:
+        return {}
+    placeholders = ", ".join(["%s"] * len(tickers))
+    cur.execute(
+        f"""
+        SELECT p.ticker, p.date, p.close
+        FROM price_history p
+        JOIN (
+            SELECT ticker, MAX(date) AS latest_date
+            FROM price_history
+            WHERE ticker IN ({placeholders}) AND date <= %s AND close IS NOT NULL
+            GROUP BY ticker
+        ) latest ON latest.ticker = p.ticker AND latest.latest_date = p.date
+        """,
+        (*tickers, as_of),
+    )
+    return {ticker: ClosePrice(price_date, close) for ticker, price_date, close in cur.fetchall()}
+
+
+def _write_snapshot(cur, snapshot_date, trades, initial_capital):
+    """Value the fund at `snapshot_date` and upsert its row."""
+    state = replay_trades(trades, initial_capital, snapshot_date)
+    long_tickers = sorted(ticker for ticker, sleeve in state.holdings if sleeve == "long")
+    valuation = value_portfolio(state, _load_closes(cur, long_tickers, snapshot_date), snapshot_date)
+
+    cur.execute(
+        "SELECT total_nav FROM portfolio_snapshots WHERE snapshot_date < %s ORDER BY snapshot_date DESC LIMIT 1",
+        (snapshot_date,),
+    )
+    prev_row = cur.fetchone()
+    returns = compute_returns(valuation.total_nav, prev_row[0] if prev_row else initial_capital, initial_capital)
+
+    cur.execute(
+        """
+        INSERT INTO portfolio_snapshots
+            (snapshot_date, total_nav, long_sleeve_value, hedge_sleeve_value,
+             cash_balance, daily_pnl, daily_return_pct, cumulative_return_pct)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (snapshot_date) DO UPDATE
+            SET total_nav = EXCLUDED.total_nav,
+                long_sleeve_value = EXCLUDED.long_sleeve_value,
+                hedge_sleeve_value = EXCLUDED.hedge_sleeve_value,
+                cash_balance = EXCLUDED.cash_balance,
+                daily_pnl = EXCLUDED.daily_pnl,
+                daily_return_pct = EXCLUDED.daily_return_pct,
+                cumulative_return_pct = EXCLUDED.cumulative_return_pct
+        """,
+        (snapshot_date, valuation.total_nav, valuation.long_value, valuation.hedge_value,
+         valuation.cash, returns.daily_pnl, returns.daily_return_pct, returns.cumulative_return_pct),
+    )
+    return state, valuation, returns
+
+
+def _mark_live_long_positions(cur, today):
+    """Re-mark the long sleeve's live rows. Rows without a close keep their price."""
+    cur.execute("SELECT ticker, quantity, avg_cost_basis FROM positions WHERE sleeve = 'long'")
+    positions = cur.fetchall()
+    closes = _load_closes(cur, [ticker for ticker, _, _ in positions], today)
+    for ticker, quantity, avg_cost_basis in positions:
+        if ticker not in closes:
+            continue
+        price = closes[ticker].close
         cur.execute(
             """
             UPDATE positions
             SET current_price = %s, market_value = %s, unrealized_pnl = %s, last_updated = NOW()
             WHERE ticker = %s AND sleeve = 'long'
             """,
-            (mark_price, market_value, unrealized_pnl, ticker),
+            (price, quantity * price, quantity * (price - avg_cost_basis), ticker),
         )
 
 
-def _compute_cash_balance(cur, initial_capital):
-    cur.execute(
-        """
-        SELECT COALESCE(SUM(
-            CASE WHEN side = 'buy' THEN -(dollar_amount + commission_fees)
-                 ELSE (dollar_amount - commission_fees)
-            END
-        ), 0)
-        FROM trades
-        """
+def _note_position_mismatches(cur, state, job):
+    """Report live positions that disagree with the ledger NAV is built from."""
+    cur.execute("SELECT ticker, sleeve, quantity FROM positions")
+    live = {(ticker, sleeve): quantity for ticker, sleeve, quantity in cur.fetchall()}
+    for key in sorted(live.keys() | state.holdings.keys()):
+        ledger_quantity = state.holdings[key].quantity if key in state.holdings else 0
+        if abs(live.get(key, 0) - ledger_quantity) > QUANTITY_TOLERANCE:
+            job.note(f"{key[0]} ({key[1]}): positions has {live.get(key, 0)}, trades imply {ledger_quantity}")
+
+
+def _format_snapshot(snapshot_date, valuation, returns):
+    daily_pct = "n/a" if returns.daily_return_pct is None else f"{returns.daily_return_pct:.3f}%"
+    return (
+        f"Snapshot {snapshot_date}: NAV={valuation.total_nav:,.2f}  "
+        f"daily_pnl={returns.daily_pnl:,.2f} ({daily_pct})  "
+        f"cumulative={returns.cumulative_return_pct:.3f}%"
     )
-    net_cash_flow = cur.fetchone()[0]
-    return float(initial_capital) + float(net_cash_flow)
+
+
+def _snapshot_one_date(cur, snapshot_date, today, initial_capital, job):
+    trades = _load_trades(cur, snapshot_date)
+    state, valuation, returns = _write_snapshot(cur, snapshot_date, trades, initial_capital)
+    if snapshot_date == today:
+        _mark_live_long_positions(cur, today)
+        _note_position_mismatches(cur, state, job)
+
+    for warning in valuation.warnings:
+        job.note(warning)
+    job.note(
+        f"NAV={valuation.total_nav:.2f} cash={valuation.cash:.2f} "
+        f"long={valuation.long_value:.2f} hedge={valuation.hedge_value:.2f}"
+    )
+    lines = [_format_snapshot(snapshot_date, valuation, returns)]
+
+    cur.execute("SELECT 1 FROM portfolio_snapshots WHERE snapshot_date > %s LIMIT 1", (snapshot_date,))
+    if cur.fetchone():
+        lines.append(
+            f"NOTE: later snapshots exist and may now have stale values; "
+            f"run --rebuild --from {snapshot_date} to refresh them."
+        )
+    return lines
+
+
+def _rebuild_snapshots(cur, from_date, today, initial_capital, job):
+    cur.execute(
+        "SELECT snapshot_date FROM portfolio_snapshots WHERE snapshot_date >= %s AND snapshot_date <= %s"
+        " ORDER BY snapshot_date",
+        (from_date, today),
+    )
+    snapshot_dates = [row[0] for row in cur.fetchall()]
+    trades = _load_trades(cur, today)
+
+    lines = []
+    warnings = Counter()
+    for snapshot_date in snapshot_dates:
+        _, valuation, returns = _write_snapshot(cur, snapshot_date, trades, initial_capital)
+        lines.append(_format_snapshot(snapshot_date, valuation, returns))
+        warnings.update(valuation.warnings)
+
+    for warning, count in warnings.items():
+        job.note(f"{warning} [{count} snapshot(s)]")
+    job.note(f"rebuilt {len(snapshot_dates)} snapshot(s) from {from_date}")
+    return lines + [f"Rebuilt {len(snapshot_dates)} snapshot(s)."]
+
+
+def _parse_args():
+    parser = argparse.ArgumentParser(description="Compute daily portfolio_snapshots rows (Phase 7).")
+    parser.add_argument("--date", type=date.fromisoformat, help="Snapshot date, YYYY-MM-DD, defaults to today")
+    parser.add_argument("--rebuild", action="store_true",
+                        help="Recompute existing snapshots in date order instead of taking a new one")
+    parser.add_argument("--from", dest="from_date", type=date.fromisoformat,
+                        help="With --rebuild: first date to recompute, defaults to fund_start_date")
+    args = parser.parse_args()
+    if args.rebuild and args.date:
+        parser.error("--date cannot be combined with --rebuild; use --from")
+    if args.from_date and not args.rebuild:
+        parser.error("--from requires --rebuild")
+    return args
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Compute a daily portfolio_snapshots row (Phase 7).")
-    parser.add_argument("--date", help="Snapshot date, YYYY-MM-DD, defaults to today")
-    args = parser.parse_args()
-    snapshot_date = date.fromisoformat(args.date) if args.date else date.today()
+    args = _parse_args()
+    today = date.today()
 
     conn = get_connection()
     try:
         with conn.cursor() as cur:
             cur.execute("SELECT fund_start_date, initial_capital FROM fund_metadata WHERE id = 1")
             fund_row = cur.fetchone()
-        if not fund_row or not fund_row[0]:
+        if not fund_row or not fund_row[0] or not fund_row[1]:
             print(
                 "ERROR: fund_metadata is not initialized. Run scripts/init_fund_metadata.py first.",
                 file=sys.stderr,
@@ -123,66 +262,31 @@ def main():
             sys.exit(1)
         fund_start_date, initial_capital = fund_row
 
-        if snapshot_date < fund_start_date:
+        # A rebuild starts at fund inception unless told otherwise; a single snapshot is for today.
+        target_date = (args.from_date or fund_start_date) if args.rebuild else (args.date or today)
+        if target_date < fund_start_date:
             print(
-                f"ERROR: snapshot date {snapshot_date} is before fund_start_date {fund_start_date}.",
+                f"ERROR: {target_date} is before fund_start_date {fund_start_date}.",
                 file=sys.stderr,
             )
             sys.exit(1)
+        if target_date > today:
+            print(f"ERROR: {target_date} is in the future.", file=sys.stderr)
+            sys.exit(1)
 
-        with JobRun(conn, stage="portfolio_snapshot", run_type="manual") as job:
-            with conn:
-                with conn.cursor() as cur:
-                    _mark_long_sleeve_to_market(cur, snapshot_date, job)
-
-                    cash_balance = _compute_cash_balance(cur, initial_capital)
-
-                    cur.execute("SELECT COALESCE(SUM(market_value), 0) FROM positions WHERE sleeve = 'long'")
-                    long_sleeve_value = float(cur.fetchone()[0])
-
-                    cur.execute("SELECT COALESCE(SUM(market_value), 0) FROM positions WHERE sleeve = 'hedge'")
-                    hedge_sleeve_value = float(cur.fetchone()[0])
-
-                    total_nav = cash_balance + long_sleeve_value + hedge_sleeve_value
-
-                    cur.execute(
-                        "SELECT total_nav FROM portfolio_snapshots WHERE snapshot_date < %s ORDER BY snapshot_date DESC LIMIT 1",
-                        (snapshot_date,),
-                    )
-                    prev_row = cur.fetchone()
-                    prev_nav = float(prev_row[0]) if prev_row else float(initial_capital)
-
-                    daily_pnl = total_nav - prev_nav
-                    daily_return_pct = (daily_pnl / prev_nav * 100) if prev_nav else None
-                    cumulative_return_pct = (
-                        (total_nav - float(initial_capital)) / float(initial_capital) * 100
-                    )
-
-                    cur.execute(
-                        """
-                        INSERT INTO portfolio_snapshots
-                            (snapshot_date, total_nav, long_sleeve_value, hedge_sleeve_value,
-                             cash_balance, daily_pnl, daily_return_pct, cumulative_return_pct)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (snapshot_date) DO UPDATE
-                            SET total_nav = EXCLUDED.total_nav,
-                                long_sleeve_value = EXCLUDED.long_sleeve_value,
-                                hedge_sleeve_value = EXCLUDED.hedge_sleeve_value,
-                                cash_balance = EXCLUDED.cash_balance,
-                                daily_pnl = EXCLUDED.daily_pnl,
-                                daily_return_pct = EXCLUDED.daily_return_pct,
-                                cumulative_return_pct = EXCLUDED.cumulative_return_pct
-                        """,
-                        (snapshot_date, total_nav, long_sleeve_value, hedge_sleeve_value,
-                         cash_balance, daily_pnl, daily_return_pct, cumulative_return_pct),
-                    )
-                    job.note(f"NAV={total_nav:.2f} cash={cash_balance:.2f} long={long_sleeve_value:.2f} hedge={hedge_sleeve_value:.2f}")
-
-            print(
-                f"Snapshot {snapshot_date}: NAV={total_nav:,.2f}  "
-                f"daily_pnl={daily_pnl:,.2f} ({daily_return_pct:.3f}%)  "
-                f"cumulative={cumulative_return_pct:.3f}%"
-            )
+        try:
+            with JobRun(conn, stage="portfolio_snapshot", run_type="manual") as job:
+                # One transaction: an error on any date rolls back all of them.
+                with conn:
+                    with conn.cursor() as cur:
+                        if args.rebuild:
+                            lines = _rebuild_snapshots(cur, target_date, today, initial_capital, job)
+                        else:
+                            lines = _snapshot_one_date(cur, target_date, today, initial_capital, job)
+        except LedgerError as exc:
+            print(f"ERROR: {exc}. No snapshots were changed.", file=sys.stderr)
+            sys.exit(1)
+        print("\n".join(lines))
     finally:
         conn.close()
 
