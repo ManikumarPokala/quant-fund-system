@@ -22,10 +22,14 @@ end to end.
 | `scripts/upload_manual_tickers.py` | Phase 1: manual ticker list upload → `universe` |
 | `scripts/run_ingestion_cron.py` | Phase 1: daily price + fundamentals backfill/maintenance |
 | `scripts/run_factor_scoring_cron.py` | Phase 2: weekly factor scoring → `factor_scores` |
+| `scripts/init_fund_metadata.py` | Phase 7: one-time fund start date and initial capital |
+| `scripts/record_trade.py` | Phase 7: record an executed trade → `trades`, `positions` |
+| `scripts/compute_portfolio_snapshot.py` | Phase 7: point-in-time NAV → `portfolio_snapshots`; `--rebuild` recomputes history |
 | `src/providers/` | Price providers (Tiingo, yfinance) behind a shared interface + automatic fallback; SEC EDGAR fundamentals client |
 | `src/universe/` | Index constituent sources + diffing/upload/liquidity-filter logic |
 | `src/ingestion/` | Backfill-then-maintenance orchestration + daily/rolling-30-day budget tracking |
 | `src/scoring/` | Phase 2: bulk data fetch, momentum/low-vol/quality/value raw factors, sector-relative z-scoring |
+| `src/portfolio/` | Phase 7: portfolio accounting (trade replay, valuation, returns), no database access |
 | `.github/workflows/hello_world.yml` | Runs the Phase 0 milestone on GitHub Actions |
 | `.github/workflows/keepalive.yml` | Monthly commit preventing GitHub's 60-day scheduled-workflow disable (fix #1) |
 | `.github/workflows/price_ingestion_cron.yml` | Daily price ingestion cron (scheduled — validated, provider fallback + request pacing in place) |
@@ -36,6 +40,52 @@ end to end.
 | `.env.example` | Every environment variable this system needs |
 | `SETUP.md` | Step-by-step Phase 0 + Phase 1 instructions |
 | `DESIGN.md` | The full design spec this scaffold implements |
+
+## Architecture
+
+Every stage is a separate script that reads and writes Postgres; stages
+never call each other directly. Rounded boxes are tables.
+
+```mermaid
+flowchart TD
+    subgraph Data
+        U[Universe sync] --> universe(universe)
+        universe --> I[Price + fundamentals ingestion]
+        I --> prices(price_history)
+        I --> fundamentals(fundamentals)
+    end
+
+    subgraph Signals
+        F[Factor scoring] --> scores(factor_scores)
+        scores --> M[ML ranking]
+        M --> rankings(ml_rankings)
+        rankings --> C[Correlation + sector filter]
+        C --> shortlist(correlation_filtered_shortlist)
+        shortlist --> R[Risk sizing]
+        R --> picks(daily_picks)
+    end
+
+    subgraph Portfolio
+        T[record_trade.py] --> trades(trades)
+        T --> positions(positions)
+        trades --> S[compute_portfolio_snapshot.py]
+        S --> snapshots(portfolio_snapshots)
+        S -. re-marks prices, today only .-> positions
+    end
+
+    prices --> F
+    fundamentals --> F
+    picks -. executed and confirmed by hand .-> T
+    prices --> S
+    positions --> C
+    H[Hedge sizing] --> hedge(vol_hedge_state)
+    snapshots --> G[Flask GUI]
+    positions --> G
+    picks --> G
+    hedge --> G
+```
+
+Only the main data flows are shown. Every job also logs to `job_runs`.
 
 ## Price data providers
 
@@ -100,12 +150,120 @@ metric. Also, `factor_scores.decile_rank` is left NULL: DESIGN.md's
 fix #5 removed the fixed-weight composite this column was presumably
 built around, and no per-factor decile meaning is specified anywhere.
 
+## Phase 7 — Portfolio snapshots
+
+`scripts/compute_portfolio_snapshot.py` writes one `portfolio_snapshots` row
+per date. The dashboard's NAV and the Returns screen both read that table.
+
+### How a date is valued
+
+`trades` is the permanent ledger. `positions` is only the current state, so
+it is never used to value the fund:
+
+1. Replay trades dated **on or before** the snapshot date, starting from
+   `fund_metadata.initial_capital`. Buys reduce cash by amount plus
+   commission; sells add amount minus commission.
+2. Value long holdings at the latest `price_history.close` **on or before**
+   the snapshot date, and hedge holdings at their last execution price.
+3. `NAV = cash + long sleeve + hedge sleeve`. Daily return is measured
+   against the previous stored snapshot, cumulative return against initial
+   capital.
+
+Trades or prices dated later therefore cannot change an earlier NAV. The
+calculations are in `src/portfolio/ledger.py`, use `Decimal` throughout and
+are not rounded.
+
+| Situation | Behaviour |
+|---|---|
+| No close on or before the date | Uses the last execution price up to that date and logs a note in `job_runs` |
+| Latest close is more than 7 days old | Uses it and logs a note |
+| More sold than held at the end of any day | Stops with an error; nothing is written |
+| Trade with a missing amount | Stops with an error; nothing is written |
+| Live `positions` quantities disagree with `trades` | Today's run logs a note |
+
+### Usage
+
+```bash
+python scripts/compute_portfolio_snapshot.py                              # today
+python scripts/compute_portfolio_snapshot.py --date 2026-07-15            # one past date
+python scripts/compute_portfolio_snapshot.py --rebuild                    # all existing snapshots
+python scripts/compute_portfolio_snapshot.py --rebuild --from 2026-07-15  # that date onwards
+```
+
+Today's run also re-marks the long sleeve's prices in `positions`. Runs for
+past dates, and `--rebuild`, never write to `positions`. Dates before the
+fund started or in the future are rejected.
+
+### Rebuilding history
+
+Run `--rebuild` after recording a backdated trade or correcting past prices.
+Also run it once if any snapshots were stored before point-in-time valuation
+was added, because those rows may include later trades.
+
+- Existing snapshots are recomputed oldest first, so each daily return uses
+  a corrected previous NAV. Missing dates are not created.
+- It is a single transaction: if one date fails, none are changed.
+- Running it again on the same data gives the same result.
+- With `--from`, the first daily return uses the stored snapshot before that
+  date, so start early enough to cover every incorrect row.
+
+### Example
+
+Initial capital $10,000, no commissions:
+
+| Date | Event |
+|---|---|
+| Jan 2 | Buy 10 shares at $100 |
+| Jan 3 | Close at $120 |
+| Jan 4 | Sell 10 shares at $150 |
+
+Recomputing the January 3 snapshot after the January 4 sale:
+
+| | Cash | Long sleeve | NAV |
+|---|---|---|---|
+| Before (current positions, all trades) | $10,500 | $0 | $10,500 |
+| Now (trades and prices up to Jan 3) | $9,000 | $1,200 | **$10,200** |
+
+To reproduce it:
+
+```bash
+python -m pytest -q tests/test_compute_portfolio_snapshot.py -k later_sale
+```
+
+### Known limitations
+
+- Hedge positions are not marked to market between trades, and contract
+  multipliers are not applied. This matches how `record_trade.py` stores them.
+- Splits, dividends, mergers, and capital added or withdrawn after inception
+  are not modelled. Price providers can restate past closes after a split
+  while `trades` keeps the original share count, which would distort NAV.
+- Prices are point-in-time by date, not by revision: if a past close is
+  corrected in `price_history`, a rebuild uses the corrected value.
+- Trades have a date but no time, so overselling is checked at the end of
+  each day.
+
+## Testing
+
+```bash
+pip install pytest
+python -m pytest -q
+```
+
+The suite needs no network, credentials or database server. The snapshot
+tests run the script's SQL against in-memory SQLite. To run only those:
+
+```bash
+python -m pytest -q tests/test_portfolio_ledger.py tests/test_compute_portfolio_snapshot.py
+```
+
 ## Build sequence
 
-This scaffold covers **Phase 0, Phase 1, and Phase 2** (DESIGN.md §13). Phases 3–11 —
-the rest of the 6-stage pipeline, exit rules, trade tracking, the GUI, the
-hedge sleeve, and the backtest engine — are built incrementally on top of
-this, each with its own milestone before moving to the next.
+Phases follow DESIGN.md §13, each with its own milestone before moving to the
+next. Phases 0–2 are described above. Scripts also exist for ML ranking,
+correlation filtering, risk sizing, trade tracking, hedge sizing and the GUI.
+Stage 6 portfolio risk aggregation, exit rules and the backtest engine are
+not built yet. Several workflows are manual-trigger-only until validated
+live; check `.github/workflows/` before enabling a schedule.
 
 ## Security notes (this repo is public)
 
